@@ -1,0 +1,69 @@
+# Example wiring. Every port is on loopback only. The agent gets HOMEOPS_TOKEN, which opens the sidecars
+# and nothing else; config/ (refresh tokens, the vault token) must never be mounted into the agent.
+name: agent-sidecars
+
+services:
+  gmailops:
+    build: ./sidecars/gmailops
+    restart: unless-stopped
+    ports: ["127.0.0.1:8654:8654"]
+    environment:
+      - HOMEOPS_TOKEN=${HOMEOPS_TOKEN:?}
+      - TZ=America/New_York
+    volumes:
+      - ./state/gmailops:/state
+      - ./config/gmailops:/config         # token.json, mode 600
+      - ./config/vault:/bws:ro            # bws_token
+    mem_limit: 192m
+
+  haops:
+    build: ./sidecars/haops
+    restart: unless-stopped
+    network_mode: host                # binds 127.0.0.1:8655 itself
+    environment:
+      - HOMEOPS_TOKEN=${HOMEOPS_TOKEN:?}
+      - TZ=America/New_York
+      - HA_URL=http://127.0.0.1:8123
+    volumes:
+      - ./state/haops:/state
+      - ./config/vault:/bws:ro
+    mem_limit: 128m
+
+  photoops:
+    build: ./sidecars/photoops
+    restart: unless-stopped
+    network_mode: host                # binds 127.0.0.1:8653 itself
+    environment:
+      - HOMEOPS_TOKEN=${HOMEOPS_TOKEN:?}
+      - TZ=America/New_York
+      - IMMICH_URL=http://192.0.2.10:2283
+      - PHOTOOPS_PUBLIC_URL=https://photos.example.com
+    volumes:
+      - ./state/photoops:/state
+      - ./config/vault:/bws:ro
+    mem_limit: 512m
+
+  homeops:
+    build: ./sidecars/homeops
+    restart: unless-stopped
+    ports: ["127.0.0.1:8650:8650"]
+    environment:
+      - HOMEOPS_TOKEN=${HOMEOPS_TOKEN:?}
+      - TZ=America/New_York
+      - HOMEOPS_RESTART_ALLOW=immich_server,caddy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock   # the only container that gets it
+      - ./state/homeops:/state
+    mem_limit: 64m
+    group_add: ["${DOCKER_GID:?}"]    # may use the Docker socket
+
+  healthops:
+    build: ./sidecars/healthops
+    restart: unless-stopped
+    environment:
+      - TZ=America/New_York
+    volumes:
+      - ./state/healthops:/state          # the agent reads these files; there is no port
+      - ./config/healthops:/config
+      - ./config/vault:/bws:ro
+    mem_limit: 128m

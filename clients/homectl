@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""homectl — Hermes' client for the homeops service (the only Docker access Hermes has).
+
+  homectl ps                                   all containers, state, restartable flag
+  homectl logs <name> [--tail N] [--since 2h] [--grep REGEX]
+  homectl inspect <name>                       state, health checks, mounts (no env/secrets)
+  homectl allowlist                            what may be restarted
+  homectl files [--stack S]                    readable repo/config/log files (allowlist)
+  homectl cat <stack/path> [--tail-bytes N]    read one (large files: last 256 KB)
+  homectl grep REGEX [--stack S] [--glob G]    search readable files (case-insensitive)
+  homectl restart <name> --reason "why"        allowlisted containers only, max 3/h each
+"""
+import argparse
+import json
+import os
+import signal
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # `homectl … | head` must not traceback
+
+BASE = os.environ.get("HOMEOPS_URL", "http://127.0.0.1:8650")
+TOKEN = os.environ.get("HOMEOPS_TOKEN", "")
+
+
+def call(method, path, params=None):
+    url = f"{BASE}{path}"
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")})
+    req = urllib.request.Request(url, method=method, headers={"X-Homeops-Token": TOKEN})
+    try:
+        with urllib.request.urlopen(req, timeout=150) as r:
+            return r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        try:
+            body = json.loads(body).get("error", body)
+        except ValueError:
+            pass
+        sys.exit(f"homectl: {e.code}: {body}")
+    except urllib.error.URLError as e:
+        sys.exit(f"homectl: homeops unreachable at {BASE}: {e.reason}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="homectl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("ps")
+    sub.add_parser("allowlist")
+    lg = sub.add_parser("logs")
+    lg.add_argument("name")
+    lg.add_argument("--tail", type=int, default=300)
+    lg.add_argument("--since")
+    lg.add_argument("--grep")
+    ins = sub.add_parser("inspect")
+    ins.add_argument("name")
+    rs = sub.add_parser("restart")
+    rs.add_argument("name")
+    rs.add_argument("--reason", required=True)
+    fl = sub.add_parser("files")
+    fl.add_argument("--stack")
+    ct = sub.add_parser("cat")
+    ct.add_argument("path")
+    ct.add_argument("--tail-bytes", type=int, default=0)
+    gp = sub.add_parser("grep")
+    gp.add_argument("pattern")
+    gp.add_argument("--stack")
+    gp.add_argument("--glob")
+    a = p.parse_args()
+
+    if a.cmd == "ps":
+        rows = json.loads(call("GET", "/ps"))
+        for r in rows:
+            flag = "R" if r["restartable"] else "-"
+            print(f"{flag} {r['project'][:14]:<14} {r['name']:<26} {r['state']:<9} {r['status']}")
+        print("\n(R = restartable via homectl)")
+    elif a.cmd == "allowlist":
+        print(call("GET", "/allowlist"))
+    elif a.cmd == "logs":
+        print(call("GET", f"/logs/{urllib.parse.quote(a.name)}", {"tail": a.tail, "since": a.since, "grep": a.grep}))
+    elif a.cmd == "inspect":
+        print(call("GET", f"/inspect/{urllib.parse.quote(a.name)}"))
+    elif a.cmd == "files":
+        for f in json.loads(call("GET", "/files", {"stack": a.stack})):
+            print(f"{f['mtime']}  {f['bytes']:>10}  {f['path']}")
+    elif a.cmd == "cat":
+        print(call("GET", "/file", {"path": a.path, "tail_bytes": a.tail_bytes or None}))
+    elif a.cmd == "grep":
+        print(call("GET", "/grep", {"pattern": a.pattern, "stack": a.stack, "glob": a.glob}))
+    elif a.cmd == "restart":
+        print(call("POST", f"/restart/{urllib.parse.quote(a.name)}", {"reason": a.reason}))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,5 @@
+name: sender_access
+version: 0.1.0
+description: "Per-sender tool access, enforced in a pre_tool_call hook. Fails closed."
+provides_hooks:
+  - pre_tool_call

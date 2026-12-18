@@ -1,0 +1,20 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: tests
+        run: docker run --rm -v "$PWD:/r" -w /r python:3.13-slim sh -c "pip install -q --root-user-action=ignore pillow==12.3.0 && ./run-tests.sh"
+      - name: compose file
+        run: HOMEOPS_TOKEN=x DOCKER_GID=1 docker compose config -q

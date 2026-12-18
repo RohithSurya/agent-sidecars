@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""photos — Hermes' client for photoops (the only Immich access Hermes has). The owner's photo library.
+
+  photos status                                  Immich version, the key's permissions, library size
+  photos search [--text "what it shows"] [--ocr "words written in it"] [--from D] [--to D]
+                [--album NAME|ID] [--person NAME] [--type image|video] [--city C] [--file NAME]
+                [--favorite] [--oldest-first] [--limit N]
+                                                 newest first (with --text: best match first); dates YYYY-MM-DD
+  photos show <id>                               one photo: time, place, camera, people, albums, link
+  photos ocr <id>…                               the text Immich read in a photo, rebuilt into rows
+  photos get <id>… [--bands]                     save an upright JPEG under /opt/data/photoops/img/<id>/ and print
+                                                 the path; --bands also cuts the text area into zoomed strips
+                                                 (receipts, documents) and prints the OCR rows
+  photos albums | photos people                  what exists
+  photos link <id>…                              the Immich address of a photo (opens for the owner only)
+
+  photos share <id>… [--days 30] --reason "why"  PUBLIC link (anyone with it sees the photo); expires, no location
+  photos album-create <name> [<id>…] --reason "why"
+  photos album-add <album> <id>… --reason "why"
+  photos upload <path> [--album NAME] --reason "why"
+                                                 put a file the owner sent (under /opt/data/cache/) into Immich
+
+Nothing here deletes, trashes or edits a photo.
+"""
+import argparse
+import json
+import os
+import signal
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # `photos … | head` must not traceback
+
+BASE = os.environ.get("PHOTOOPS_URL", "http://127.0.0.1:8653")
+TOKEN = os.environ.get("HOMEOPS_TOKEN", "")
+
+
+def call(method, path, params=None, body=None):
+    url = f"{BASE}{path}"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"X-Homeops-Token": TOKEN, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        text = e.read().decode("utf-8", "replace")
+        try:
+            text = json.loads(text).get("error", text)
+        except ValueError:
+            pass
+        sys.exit(f"photos: {e.code}: {text}")
+    except urllib.error.URLError as e:
+        sys.exit(f"photos: photoops unreachable at {BASE}: {e.reason}")
+
+
+def show_rows(rows):
+    for r in rows:
+        unsure = "" if r["confidence"] >= 0.9 else f"   (unsure {r['confidence']:.2f})"
+        print("    " + "  |  ".join(r["cells"]) + unsure)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="photos", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("status", "albums", "people"):
+        sub.add_parser(name)
+    se = sub.add_parser("search")
+    for flag in ("--text", "--ocr", "--album", "--person", "--type", "--city", "--file"):
+        se.add_argument(flag)
+    se.add_argument("--from", dest="day_from")
+    se.add_argument("--to", dest="day_to")
+    se.add_argument("--favorite", action="store_true")
+    se.add_argument("--oldest-first", action="store_true")
+    se.add_argument("--limit", type=int, default=20)
+    sub.add_parser("show").add_argument("id")
+    for name in ("ocr", "link"):
+        sub.add_parser(name).add_argument("ids", nargs="+")
+    ge = sub.add_parser("get")
+    ge.add_argument("ids", nargs="+")
+    ge.add_argument("--bands", action="store_true")
+    sh = sub.add_parser("share")
+    sh.add_argument("ids", nargs="+")
+    sh.add_argument("--days", type=int, default=30)
+    ac = sub.add_parser("album-create")
+    ac.add_argument("name")
+    ac.add_argument("ids", nargs="*")
+    aa = sub.add_parser("album-add")
+    aa.add_argument("album")
+    aa.add_argument("ids", nargs="+")
+    up = sub.add_parser("upload")
+    up.add_argument("path")
+    up.add_argument("--album")
+    for w in (sh, ac, aa, up):
+        w.add_argument("--reason", required=True)
+    a = p.parse_args()
+
+    if a.cmd in ("status", "albums", "people"):
+        print(json.dumps(call("GET", f"/{a.cmd}"), indent=1, ensure_ascii=False))
+    elif a.cmd == "search":
+        body = {"text": a.text, "ocr": a.ocr, "from": a.day_from, "to": a.day_to, "album": a.album,
+                "person": a.person, "type": a.type, "city": a.city, "file": a.file, "favorite": a.favorite,
+                "oldest_first": a.oldest_first, "limit": a.limit}
+        out = call("POST", "/search", body={k: v for k, v in body.items() if v})
+        for r in out["assets"]:
+            extra = "  ".join(str(x) for x in (r.get("place"), ", ".join(r.get("people", [])), r.get("description")) if x)
+            print(f"{r['id']}  {r['taken']}  {r.get('type', ''):<5} {r.get('size') or '':<10} {r.get('file') or ''}  {extra}".rstrip())
+        print(f"\n({out['count']} shown{', more exist — narrow it or raise --limit' if out['more'] else ''})")
+    elif a.cmd == "show":
+        print(json.dumps(call("GET", f"/asset/{a.id}"), indent=1, ensure_ascii=False))
+    elif a.cmd == "ocr":
+        for i in a.ids:
+            out = call("GET", f"/ocr/{i}")
+            print(f"{i} — {out['boxes']} text boxes, as rows (left → right):")
+            show_rows(out["rows"])
+    elif a.cmd == "link":
+        print("\n".join(call("GET", "/link", {"ids": ",".join(a.ids)})["links"]))
+    elif a.cmd == "get":
+        for ph in call("POST", "/fetch", body={"ids": a.ids, "bands": a.bands})["photos"]:
+            print(f"{ph['id']}  {ph['taken']}  {ph['file']}  {ph['size']}  (from the {ph['source']})")
+            print(f"  link: {ph['link']}")
+            print(f"  full: {ph['full']}")
+            for b in ph.get("bands", []):
+                print(f"  band: {b}")
+            if "ocr_rows" in ph:
+                print("  OCR rows (Immich's reading — can be wrong, and a price can sit one row off; check the bands):")
+                show_rows(ph["ocr_rows"])
+    elif a.cmd == "share":
+        print(json.dumps(call("POST", "/share", body={"ids": a.ids, "days": a.days, "reason": a.reason}), indent=1))
+    elif a.cmd == "album-create":
+        print(json.dumps(call("POST", "/album", body={"name": a.name, "ids": a.ids, "reason": a.reason}), indent=1))
+    elif a.cmd == "album-add":
+        print(json.dumps(call("POST", "/album-add", body={"album": a.album, "ids": a.ids, "reason": a.reason}), indent=1))
+    elif a.cmd == "upload":
+        print(json.dumps(call("POST", "/upload", body={"path": a.path, "album": a.album, "reason": a.reason}), indent=1))
+
+
+if __name__ == "__main__":
+    main()
